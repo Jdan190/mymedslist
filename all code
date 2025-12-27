@@ -1,0 +1,1824 @@
+meds-list/
+  app/
+    api/
+      share/
+        [token]/
+          route.ts
+    login/
+      page.tsx
+    signup/
+      page.tsx
+    settings/
+      page.tsx
+    profiles/
+      [id]/
+        page.tsx
+        share/
+          page.tsx
+        emergency/
+          page.tsx
+        print/
+          page.tsx
+    share/
+      [token]/
+        page.tsx
+    layout.tsx
+    page.tsx
+  lib/
+    entitlements.ts
+    formatMeds.ts
+    formatMedsTable.ts
+    offlineCache.ts
+    reminders.ts
+    token.ts
+    emergencySnapshot.ts
+    supabase/
+      admin.ts
+      client.ts
+  public/
+    manifest.json
+    icon-192.png   (you add)
+    icon-512.png   (you add)
+  next.config.js
+  package.json
+  .env.local (you add, do NOT commit)
+{
+  "name": "meds-list",
+  "version": "0.1.0",
+  "private": true,
+  "scripts": {
+    "dev": "next dev",
+    "build": "next build",
+    "start": "next start",
+    "lint": "next lint"
+  },
+  "dependencies": {
+    "@supabase/ssr": "^0.5.2",
+    "@supabase/supabase-js": "^2.49.1",
+    "jspdf": "^2.5.2",
+    "next": "^14.2.5",
+    "next-pwa": "^5.6.0",
+    "qrcode.react": "^3.1.0",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^20.14.10",
+    "@types/react": "^18.3.3",
+    "@types/react-dom": "^18.3.0",
+    "eslint": "^8.57.0",
+    "eslint-config-next": "^14.2.5",
+    "typescript": "^5.5.4"
+  }
+}
+const withPWA = require("next-pwa")({
+  dest: "public",
+  register: true,
+  skipWaiting: true,
+  disable: process.env.NODE_ENV === "development",
+  runtimeCaching: [
+    {
+      urlPattern: ({ request }) => request.destination === "document",
+      handler: "NetworkFirst",
+      options: {
+        cacheName: "pages",
+        networkTimeoutSeconds: 3
+      }
+    },
+    {
+      urlPattern: ({ request }) =>
+        request.destination === "script" ||
+        request.destination === "style" ||
+        request.destination === "image" ||
+        request.destination === "font",
+      handler: "StaleWhileRevalidate",
+      options: { cacheName: "assets" }
+    }
+  ]
+});
+
+module.exports = withPWA({
+  reactStrictMode: true
+});
+{
+  "name": "My Med List",
+  "short_name": "Med List",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#ffffff",
+  "theme_color": "#ffffff",
+  "icons": [
+    { "src": "/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}
+export const metadata = {
+  title: "My Med List",
+  description: "Keep your medications list ready to share.",
+  manifest: "/manifest.json"
+};
+
+export default function RootLayout({ children }: { children: React.ReactNode }) {
+  return (
+    <html lang="en">
+      <head>
+        <meta name="theme-color" content="#ffffff" />
+        <meta name="apple-mobile-web-app-capable" content="yes" />
+        <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+      </head>
+      <body style={{ fontFamily: "system-ui, -apple-system, Segoe UI, Roboto", margin: 0 }}>
+        <div style={{ maxWidth: 720, margin: "0 auto", padding: 16 }}>{children}</div>
+      </body>
+    </html>
+  );
+}
+import { createBrowserClient } from "@supabase/ssr";
+
+export function createSupabaseBrowser() {
+  return createBrowserClient(
+    process.env.NEXT_PUBLIC_SUPABASE_URL!,
+    process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!
+  );
+}
+import { createClient } from "@supabase/supabase-js";
+
+export function createSupabaseAdmin() {
+  const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
+  const service = process.env.SUPABASE_SERVICE_ROLE_KEY!;
+  return createClient(url, service, { auth: { persistSession: false } });
+}
+export type Plan = "free" | "plus" | "family";
+
+export function maxProfiles(plan: Plan) {
+  return plan === "family" ? 2 : 1;
+}
+
+export function maxActiveMeds(plan: Plan) {
+  return plan === "free" ? 10 : Number.POSITIVE_INFINITY;
+}
+
+export function canExportPdf(plan: Plan) {
+  return plan !== "free"; // Plus/Family
+}
+
+export function canShowQr(plan: Plan) {
+  return plan === "family"; // Family perk
+}
+export type Med = {
+  name: string;
+  dose: string;
+  frequency: string;
+  route: string;
+  indication?: string | null;
+  notes?: string | null;
+  is_active: boolean;
+};
+
+export function formatMedsText(profileName: string, meds: Med[]) {
+  const active = meds.filter((m) => m.is_active);
+  const stopped = meds.filter((m) => !m.is_active);
+
+  const lines: string[] = [];
+  lines.push(`Medications (Profile: ${profileName})`);
+  lines.push("");
+
+  if (active.length === 0) lines.push("- (none listed)");
+  for (const m of active) {
+    const ind = m.indication ? ` — for ${m.indication}` : "";
+    lines.push(`- ${m.name} ${m.dose} ${m.route} ${m.frequency}${ind}`);
+    if (m.notes) lines.push(`  Notes: ${m.notes}`);
+  }
+
+  if (stopped.length) {
+    lines.push("");
+    lines.push("Stopped:");
+    for (const m of stopped) {
+      lines.push(`- ${m.name} ${m.dose} ${m.route} ${m.frequency}`);
+      if (m.notes) lines.push(`  Notes: ${m.notes}`);
+    }
+  }
+
+  lines.push("");
+  lines.push(`Last updated: ${new Date().toLocaleString()}`);
+  return lines.join("\n");
+}
+export type TableMed = {
+  name: string;
+  dose: string;
+  route: string;
+  frequency: string;
+  indication?: string | null;
+  notes?: string | null;
+  is_active: boolean;
+};
+
+export function splitActiveStopped<T extends TableMed>(meds: T[]) {
+  return {
+    active: meds.filter((m) => m.is_active),
+    stopped: meds.filter((m) => !m.is_active)
+  };
+}
+
+export function safe(v?: string | null) {
+  return (v ?? "").trim();
+}
+export type OfflineSnapshot = {
+  profileId: string;
+  profileName: string;
+  meds: any[];
+  savedAt: string; // ISO
+};
+
+function key(profileId: string) {
+  return `medlist:snapshot:${profileId}`;
+}
+
+export function saveSnapshot(s: OfflineSnapshot) {
+  try {
+    localStorage.setItem(key(s.profileId), JSON.stringify(s));
+  } catch {}
+}
+
+export function loadSnapshot(profileId: string): OfflineSnapshot | null {
+  try {
+    const raw = localStorage.getItem(key(profileId));
+    if (!raw) return null;
+    return JSON.parse(raw) as OfflineSnapshot;
+  } catch {
+    return null;
+  }
+}
+export type EmergencySnapshot = {
+  profileId: string;
+  profileName: string;
+  text: string;
+  savedAt: string; // ISO
+};
+
+function key(profileId: string) {
+  return `medlist:emergency:${profileId}`;
+}
+
+export function saveEmergencySnapshot(s: EmergencySnapshot) {
+  try {
+    localStorage.setItem(key(s.profileId), JSON.stringify(s));
+  } catch {}
+}
+
+export function loadEmergencySnapshot(profileId: string): EmergencySnapshot | null {
+  try {
+    const raw = localStorage.getItem(key(profileId));
+    if (!raw) return null;
+    return JSON.parse(raw) as EmergencySnapshot;
+  } catch {
+    return null;
+  }
+}
+
+export function clearEmergencySnapshot(profileId: string) {
+  try {
+    localStorage.removeItem(key(profileId));
+  } catch {}
+}
+
+export function hasEmergencySnapshot(profileId: string) {
+  try {
+    return localStorage.getItem(key(profileId)) !== null;
+  } catch {
+    return false;
+  }
+}
+
+export function getEmergencySavedAt(profileId: string): string | null {
+  const snap = loadEmergencySnapshot(profileId);
+  return snap?.savedAt ?? null;
+}
+function reminderKey(profileId: string) {
+  return `medlist:reminder:emergency_snapshot_dismissed:${profileId}`;
+}
+
+export function isEmergencyReminderDismissed(profileId: string): boolean {
+  try {
+    return localStorage.getItem(reminderKey(profileId)) === "1";
+  } catch {
+    return false;
+  }
+}
+
+export function dismissEmergencyReminder(profileId: string) {
+  try {
+    localStorage.setItem(reminderKey(profileId), "1");
+  } catch {}
+}
+export function randomToken() {
+  return crypto.randomUUID().replace(/-/g, "") + crypto.randomUUID().replace(/-/g, "");
+}
+"use client";
+
+import { useMemo, useState } from "react";
+import { createSupabaseBrowser } from "@/lib/supabase/client";
+import Link from "next/link";
+
+export default function LoginPage() {
+  const supabase = useMemo(() => createSupabaseBrowser(), []);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [msg, setMsg] = useState<string | null>(null);
+
+  async function login() {
+    setMsg(null);
+    const res = await supabase.auth.signInWithPassword({ email, password });
+    if (res.error) return setMsg(res.error.message);
+    location.href = "/";
+  }
+
+  return (
+    <div>
+      <h1>Sign in</h1>
+      <div style={{ display: "grid", gap: 10 }}>
+        <input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email" />
+        <input value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" type="password" />
+        <button onClick={login}>Sign in</button>
+        {msg && <p style={{ color: "crimson" }}>{msg}</p>}
+      </div>
+      <p style={{ marginTop: 12 }}>
+        No account? <Link href="/signup">Create one</Link>
+      </p>
+    </div>
+  );
+}
+"use client";
+
+import { useMemo, useState } from "react";
+import { createSupabaseBrowser } from "@/lib/supabase/client";
+import Link from "next/link";
+
+export default function SignupPage() {
+  const supabase = useMemo(() => createSupabaseBrowser(), []);
+  const [email, setEmail] = useState("");
+  const [password, setPassword] = useState("");
+  const [msg, setMsg] = useState<string | null>(null);
+
+  async function signup() {
+    setMsg(null);
+    const res = await supabase.auth.signUp({ email, password });
+    if (res.error) return setMsg(res.error.message);
+    setMsg("Account created. Please sign in.");
+  }
+
+  return (
+    <div>
+      <h1>Create account</h1>
+      <div style={{ display: "grid", gap: 10 }}>
+        <input value={email} onChange={(e) => setEmail(e.target.value)} placeholder="Email" />
+        <input value={password} onChange={(e) => setPassword(e.target.value)} placeholder="Password" type="password" />
+        <button onClick={signup}>Create account</button>
+        {msg && <p>{msg}</p>}
+      </div>
+      <p style={{ marginTop: 12 }}>
+        Already have an account? <Link href="/login">Sign in</Link>
+      </p>
+    </div>
+  );
+}
+"use client";
+
+import Link from "next/link";
+import { useEffect, useMemo, useState } from "react";
+import { createSupabaseBrowser } from "@/lib/supabase/client";
+import { maxProfiles, type Plan } from "@/lib/entitlements";
+
+type Profile = { id: string; display_name: string; dob: string | null };
+
+export default function HomePage() {
+  const supabase = useMemo(() => createSupabaseBrowser(), []);
+  const [userEmail, setUserEmail] = useState<string | null>(null);
+  const [plan, setPlan] = useState<Plan>("free");
+  const [profiles, setProfiles] = useState<Profile[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [newName, setNewName] = useState("");
+
+  async function refresh() {
+    setLoading(true);
+    const { data: auth } = await supabase.auth.getUser();
+    if (!auth.user) {
+      setLoading(false);
+      return;
+    }
+    setUserEmail(auth.user.email ?? null);
+
+    // ensure entitlements row exists
+    const ent = await supabase
+      .from("entitlements")
+      .select("plan")
+      .eq("user_id", auth.user.id)
+      .maybeSingle();
+
+    if (!ent.data) {
+      await supabase.from("entitlements").insert({ user_id: auth.user.id, plan: "free" });
+      setPlan("free");
+    } else {
+      setPlan((ent.data.plan as Plan) ?? "free");
+    }
+
+    const prof = await supabase
+      .from("profiles")
+      .select("id, display_name, dob")
+      .order("created_at", { ascending: true });
+
+    setProfiles((prof.data ?? []) as Profile[]);
+    setLoading(false);
+  }
+
+  useEffect(() => {
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => {
+    (async () => {
+      const { data } = await supabase.auth.getUser();
+      if (!data.user) location.href = "/login";
+    })();
+  }, [supabase]);
+
+  async function signOut() {
+    await supabase.auth.signOut();
+    location.href = "/login";
+  }
+
+  async function createProfile() {
+    const name = newName.trim();
+    if (!name) return;
+
+    const { data: auth } = await supabase.auth.getUser();
+    if (!auth.user) return;
+
+    const allowed = maxProfiles(plan);
+    if (profiles.length >= allowed) {
+      alert(`Your plan allows up to ${allowed} profile(s). Upgrade to Family to add a second profile.`);
+      return;
+    }
+
+    const res = await supabase
+      .from("profiles")
+      .insert({ user_id: auth.user.id, display_name: name })
+      .select("id, display_name, dob")
+      .single();
+
+    if (res.error) alert(res.error.message);
+    setNewName("");
+    await refresh();
+  }
+
+  if (loading) return <p>Loading…</p>;
+
+  return (
+    <div>
+      <h1 style={{ marginTop: 8 }}>My Med List</h1>
+      <p style={{ marginTop: 4, opacity: 0.8 }}>
+        Signed in as {userEmail} • Plan: <b>{plan}</b>
+      </p>
+
+      <div style={{ display: "flex", gap: 10, margin: "12px 0", alignItems: "center" }}>
+        <button onClick={signOut}>Sign out</button>
+        <Link href="/settings">Settings</Link>
+      </div>
+
+      <h2>Profiles</h2>
+
+      <div style={{ display: "grid", gap: 10 }}>
+        {profiles.map((p) => (
+          <div key={p.id} style={{ border: "1px solid #ddd", borderRadius: 12, padding: 12 }}>
+            <div style={{ fontSize: 18, fontWeight: 700 }}>{p.display_name}</div>
+            <div style={{ marginTop: 8, display: "flex", gap: 12, flexWrap: "wrap" }}>
+              <Link href={`/profiles/${p.id}`}>Medication list</Link>
+              <Link href={`/profiles/${p.id}/share`}>Doctor View</Link>
+              <Link href={`/profiles/${p.id}/emergency`}>Emergency View</Link>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div style={{ marginTop: 16, borderTop: "1px solid #eee", paddingTop: 12 }}>
+        <h3>Add profile</h3>
+        <div style={{ display: "flex", gap: 8 }}>
+          <input
+            value={newName}
+            onChange={(e) => setNewName(e.target.value)}
+            placeholder="e.g., Me or Mom"
+            style={{ flex: 1, padding: 10, borderRadius: 10, border: "1px solid #ccc" }}
+          />
+          <button onClick={createProfile}>Add</button>
+        </div>
+
+        <p style={{ fontSize: 13, opacity: 0.75, marginTop: 8 }}>
+          Free & Plus: 1 profile. Family: 2 profiles.
+        </p>
+      </div>
+    </div>
+  );
+}
+"use client";
+
+import Link from "next/link";
+import { useEffect, useMemo, useState } from "react";
+import { createSupabaseBrowser } from "@/lib/supabase/client";
+import { type Plan } from "@/lib/entitlements";
+
+export default function SettingsPage() {
+  const supabase = useMemo(() => createSupabaseBrowser(), []);
+  const [plan, setPlan] = useState<Plan>("free");
+  const [loading, setLoading] = useState(true);
+
+  async function refresh() {
+    setLoading(true);
+    const { data: auth } = await supabase.auth.getUser();
+    if (!auth.user) {
+      location.href = "/login";
+      return;
+    }
+
+    const ent = await supabase.from("entitlements").select("plan").eq("user_id", auth.user.id).maybeSingle();
+    if (!ent.data) {
+      await supabase.from("entitlements").insert({ user_id: auth.user.id, plan: "free" });
+      setPlan("free");
+    } else {
+      setPlan((ent.data.plan as Plan) ?? "free");
+    }
+    setLoading(false);
+  }
+
+  useEffect(() => {
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  async function setDevPlan(newPlan: Plan) {
+    const { data: auth } = await supabase.auth.getUser();
+    if (!auth.user) return;
+    await supabase.from("entitlements").upsert({ user_id: auth.user.id, plan: newPlan });
+    await refresh();
+  }
+
+  if (loading) return <p>Loading…</p>;
+
+  return (
+    <div>
+      <h1>Settings</h1>
+      <p>
+        Current plan: <b>{plan}</b>
+      </p>
+
+      <div style={{ display: "flex", gap: 8 }}>
+        <Link href="/">← Back</Link>
+      </div>
+
+      <h2 style={{ marginTop: 16 }}>Plans</h2>
+      <ul>
+        <li>
+          <b>Free</b>: 1 profile, up to 10 active meds
+        </li>
+        <li>
+          <b>Plus ($9.99/yr)</b>: unlimited meds + PDF export + Print-friendly
+        </li>
+        <li>
+          <b>Family ($19.99/yr)</b>: 2 profiles + unlimited meds + PDF export + Print-friendly + QR share links
+        </li>
+      </ul>
+
+      <div style={{ marginTop: 16, borderTop: "1px solid #eee", paddingTop: 12 }}>
+        <h3>Dev controls (remove after Stripe is live)</h3>
+        <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+          <button onClick={() => setDevPlan("free")}>Set Free</button>
+          <button onClick={() => setDevPlan("plus")}>Set Plus</button>
+          <button onClick={() => setDevPlan("family")}>Set Family</button>
+        </div>
+      </div>
+    </div>
+  );
+}
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { createSupabaseBrowser } from "@/lib/supabase/client";
+import { maxActiveMeds, type Plan } from "@/lib/entitlements";
+import { loadSnapshot, saveSnapshot } from "@/lib/offlineCache";
+import { hasEmergencySnapshot, getEmergencySavedAt, saveEmergencySnapshot } from "@/lib/emergencySnapshot";
+import { formatMedsText } from "@/lib/formatMeds";
+import { isEmergencyReminderDismissed, dismissEmergencyReminder } from "@/lib/reminders";
+
+type Profile = { id: string; display_name: string };
+type Med = {
+  id: string;
+  name: string;
+  dose: string;
+  frequency: string;
+  route: string;
+  indication: string | null;
+  notes: string | null;
+  is_active: boolean;
+  updated_at: string;
+};
+
+export default function ProfilePage() {
+  const supabase = useMemo(() => createSupabaseBrowser(), []);
+  const params = useParams<{ id: string }>();
+  const profileId = params.id;
+
+  const [plan, setPlan] = useState<Plan>("free");
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [meds, setMeds] = useState<Med[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  const [isOnline, setIsOnline] = useState(true);
+
+  // emergency + reminder
+  const [hasEmergency, setHasEmergency] = useState(false);
+  const [snapshotStale, setSnapshotStale] = useState(false);
+  const [snapshotSavedAt, setSnapshotSavedAt] = useState<string | null>(null);
+  const [showEmergencyReminder, setShowEmergencyReminder] = useState(false);
+
+  // form
+  const [name, setName] = useState("");
+  const [dose, setDose] = useState("");
+  const [frequency, setFrequency] = useState("");
+  const [route, setRoute] = useState("PO");
+  const [indication, setIndication] = useState("");
+  const [notes, setNotes] = useState("");
+
+  useEffect(() => {
+    const update = () => setIsOnline(navigator.onLine);
+    update();
+    window.addEventListener("online", update);
+    window.addEventListener("offline", update);
+    return () => {
+      window.removeEventListener("online", update);
+      window.removeEventListener("offline", update);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onFocus = () => {
+      setHasEmergency(hasEmergencySnapshot(profileId));
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [profileId]);
+
+  async function refresh() {
+    setLoading(true);
+    const { data: auth } = await supabase.auth.getUser();
+    if (!auth.user) {
+      location.href = "/login";
+      return;
+    }
+
+    const ent = await supabase.from("entitlements").select("plan").eq("user_id", auth.user.id).maybeSingle();
+    const p = (ent.data?.plan as Plan) ?? "free";
+    setPlan(p);
+
+    const prof = await supabase.from("profiles").select("id, display_name").eq("id", profileId).single();
+    if (prof.error) {
+      alert(prof.error.message);
+      location.href = "/";
+      return;
+    }
+    setProfile(prof.data as Profile);
+
+    const list = await supabase
+      .from("medications")
+      .select("id,name,dose,frequency,route,indication,notes,is_active,updated_at")
+      .eq("profile_id", profileId)
+      .order("created_at", { ascending: true });
+
+    if (list.error) {
+      // offline fallback
+      const snap = loadSnapshot(profileId);
+      if (snap) {
+        setMeds(snap.meds);
+        setHasEmergency(hasEmergencySnapshot(profileId));
+        setLoading(false);
+        return;
+      }
+      alert(list.error.message);
+      setLoading(false);
+      return;
+    }
+
+    const medsData = (list.data ?? []) as Med[];
+    setMeds(medsData);
+
+    // save offline snapshot
+    saveSnapshot({
+      profileId,
+      profileName: (prof.data as Profile).display_name,
+      meds: medsData,
+      savedAt: new Date().toISOString()
+    });
+
+    // emergency snapshot status
+    const hasSnap = hasEmergencySnapshot(profileId);
+    setHasEmergency(hasSnap);
+
+    // staleness check
+    const savedAtIso = getEmergencySavedAt(profileId);
+    setSnapshotSavedAt(savedAtIso);
+
+    if (!savedAtIso || !hasSnap) {
+      setSnapshotStale(false);
+    } else {
+      const savedAtMs = new Date(savedAtIso).getTime();
+      const newestMs = medsData.reduce((max, m) => {
+        const t = new Date(m.updated_at).getTime();
+        return t > max ? t : max;
+      }, 0);
+      setSnapshotStale(newestMs > savedAtMs);
+    }
+
+    // one-time reminder (>=3 active meds, no snapshot, not dismissed)
+    const activeMeds = medsData.filter((m) => m.is_active).length;
+    const dismissed = isEmergencyReminderDismissed(profileId);
+    setShowEmergencyReminder(!dismissed && !hasSnap && activeMeds >= 3);
+
+    setLoading(false);
+  }
+
+  useEffect(() => {
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profileId]);
+
+  const activeCount = meds.filter((m) => m.is_active).length;
+
+  async function addMed() {
+    const n = name.trim();
+    const d = dose.trim();
+    const f = frequency.trim();
+    const r = route.trim() || "PO";
+
+    if (!n || !d || !f) {
+      alert("Please enter name, dose, and frequency.");
+      return;
+    }
+
+    const limit = maxActiveMeds(plan);
+    if (plan === "free" && activeCount >= limit) {
+      alert("Free plan supports up to 10 active medications. Upgrade to Plus ($9.99/yr) to add more.");
+      return;
+    }
+
+    const res = await supabase.from("medications").insert({
+      profile_id: profileId,
+      name: n,
+      dose: d,
+      frequency: f,
+      route: r,
+      indication: indication.trim() || null,
+      notes: notes.trim() || null,
+      is_active: true
+    });
+
+    if (res.error) alert(res.error.message);
+
+    setName("");
+    setDose("");
+    setFrequency("");
+    setRoute("PO");
+    setIndication("");
+    setNotes("");
+
+    await refresh();
+  }
+
+  async function toggleActive(med: Med) {
+    if (!med.is_active) {
+      const limit = maxActiveMeds(plan);
+      if (plan === "free" && activeCount >= limit) {
+        alert("Free plan supports up to 10 active medications. Upgrade to reactivate more.");
+        return;
+      }
+    }
+
+    const res = await supabase.from("medications").update({ is_active: !med.is_active }).eq("id", med.id);
+    if (res.error) alert(res.error.message);
+    await refresh();
+  }
+
+  async function removeMed(medId: string) {
+    if (!confirm("Delete this medication?")) return;
+    const res = await supabase.from("medications").delete().eq("id", medId);
+    if (res.error) alert(res.error.message);
+    await refresh();
+  }
+
+  function notNowEmergencyReminder() {
+    dismissEmergencyReminder(profileId);
+    setShowEmergencyReminder(false);
+  }
+
+  function makeSnapshotCurrent() {
+    if (!profile) return;
+    const text = formatMedsText(profile.display_name, meds as any);
+    saveEmergencySnapshot({
+      profileId,
+      profileName: profile.display_name,
+      text,
+      savedAt: new Date().toISOString()
+    });
+    const nowIso = new Date().toISOString();
+    setSnapshotStale(false);
+    setSnapshotSavedAt(nowIso);
+    setHasEmergency(true);
+    alert("Emergency Snapshot updated.");
+  }
+
+  if (loading) return <p>Loading…</p>;
+  if (!profile) return null;
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 12 }}>
+        <div>
+          <h1 style={{ marginBottom: 4 }}>{profile.display_name}</h1>
+          <div style={{ opacity: 0.8 }}>
+            Plan: <b>{plan}</b> • Active meds: <b>{activeCount}</b>
+            {plan === "free" ? " / 10" : ""}
+          </div>
+        </div>
+
+        <div style={{ display: "grid", gap: 8, textAlign: "right" }}>
+          <Link href="/">← Profiles</Link>
+          <Link href={`/profiles/${profileId}/share`}>Doctor View →</Link>
+
+          {hasEmergency ? (
+            <Link
+              href={`/profiles/${profileId}/emergency`}
+              style={{
+                display: "inline-block",
+                padding: "10px 12px",
+                borderRadius: 12,
+                border: "2px solid #111",
+                textAlign: "center",
+                fontWeight: 900,
+                textDecoration: "none"
+              }}
+            >
+              Emergency View
+            </Link>
+          ) : (
+            <Link
+              href={`/profiles/${profileId}/share`}
+              style={{
+                display: "inline-block",
+                padding: "10px 12px",
+                borderRadius: 12,
+                border: "1px solid #ddd",
+                textAlign: "center",
+                fontWeight: 800,
+                textDecoration: "none"
+              }}
+            >
+              Save Emergency Snapshot
+            </Link>
+          )}
+
+          {plan !== "free" && <Link href={`/profiles/${profileId}/print`}>Print-friendly</Link>}
+        </div>
+      </div>
+
+      {!isOnline && (
+        <div style={{ border: "1px solid #ddd", borderRadius: 12, padding: 12, marginTop: 12 }}>
+          <b>Offline mode</b>
+          <div style={{ opacity: 0.8 }}>Showing your last saved medication list.</div>
+        </div>
+      )}
+
+      {showEmergencyReminder && (
+        <div style={{ border: "2px solid #111", borderRadius: 12, padding: 12, marginTop: 12 }}>
+          <div style={{ fontWeight: 900, fontSize: 16 }}>Save an Emergency Snapshot</div>
+          <div style={{ opacity: 0.85, marginTop: 4 }}>
+            This creates a read-only “Emergency View” that works even if you have no internet (ER/hospital).
+          </div>
+          <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <Link
+              href={`/profiles/${profileId}/share`}
+              style={{
+                display: "inline-block",
+                padding: "10px 12px",
+                borderRadius: 12,
+                border: "2px solid #111",
+                fontWeight: 900,
+                textDecoration: "none"
+              }}
+            >
+              Save now
+            </Link>
+            <button onClick={notNowEmergencyReminder}>Not now</button>
+          </div>
+        </div>
+      )}
+
+      {hasEmergency && snapshotStale && (
+        <div style={{ border: "2px solid #111", borderRadius: 12, padding: 12, marginTop: 12 }}>
+          <div style={{ fontWeight: 900, fontSize: 16 }}>Emergency Snapshot is out of date</div>
+          <div style={{ opacity: 0.85, marginTop: 4 }}>
+            Your saved Emergency View may not match your current medication list.
+          </div>
+          {snapshotSavedAt && (
+            <div style={{ opacity: 0.7, marginTop: 4, fontSize: 13 }}>
+              Snapshot saved: {new Date(snapshotSavedAt).toLocaleString()}
+            </div>
+          )}
+          <div style={{ marginTop: 10, display: "flex", gap: 8, flexWrap: "wrap" }}>
+            <button onClick={makeSnapshotCurrent}>Make Emergency Snapshot Current</button>
+            <Link href={`/profiles/${profileId}/emergency`}>Open Emergency View</Link>
+          </div>
+        </div>
+      )}
+
+      <h2 style={{ marginTop: 16 }}>Add medication</h2>
+      <div style={{ display: "grid", gap: 8, padding: 12, border: "1px solid #ddd", borderRadius: 12 }}>
+        <input value={name} onChange={(e) => setName(e.target.value)} placeholder="Medication name (e.g., Metoprolol succinate)" />
+        <div style={{ display: "flex", gap: 8 }}>
+          <input style={{ flex: 1 }} value={dose} onChange={(e) => setDose(e.target.value)} placeholder="Dose (e.g., 25 mg)" />
+          <input style={{ width: 90 }} value={route} onChange={(e) => setRoute(e.target.value)} placeholder="Route (PO)" />
+        </div>
+        <input value={frequency} onChange={(e) => setFrequency(e.target.value)} placeholder="Frequency (e.g., daily, BID)" />
+        <input value={indication} onChange={(e) => setIndication(e.target.value)} placeholder="Indication (optional)" />
+        <input value={notes} onChange={(e) => setNotes(e.target.value)} placeholder="Notes (optional)" />
+        <button onClick={addMed}>Add</button>
+
+        {plan === "free" && (
+          <p style={{ fontSize: 13, margin: 0, opacity: 0.75 }}>
+            Free includes up to 10 active meds. Upgrade to Plus ($9.99/yr) for unlimited.
+          </p>
+        )}
+      </div>
+
+      <h2 style={{ marginTop: 16 }}>Medication list</h2>
+      <div style={{ display: "grid", gap: 10 }}>
+        {meds.map((m) => (
+          <div key={m.id} style={{ border: "1px solid #eee", borderRadius: 12, padding: 12 }}>
+            <div style={{ display: "flex", justifyContent: "space-between", gap: 10 }}>
+              <div>
+                <div style={{ fontWeight: 800, fontSize: 16 }}>
+                  {m.name} {m.is_active ? "" : "(stopped)"}
+                </div>
+                <div style={{ opacity: 0.85 }}>
+                  {m.dose} • {m.route} • {m.frequency}
+                </div>
+                {m.indication && <div style={{ opacity: 0.8 }}>For: {m.indication}</div>}
+                {m.notes && <div style={{ opacity: 0.8 }}>Notes: {m.notes}</div>}
+              </div>
+              <div style={{ display: "grid", gap: 6 }}>
+                <button onClick={() => toggleActive(m)}>{m.is_active ? "Stop" : "Reactivate"}</button>
+                <button onClick={() => removeMed(m.id)}>Delete</button>
+              </div>
+            </div>
+          </div>
+        ))}
+
+        {meds.length === 0 && <p style={{ opacity: 0.75 }}>No medications yet.</p>}
+      </div>
+    </div>
+  );
+}
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { createSupabaseBrowser } from "@/lib/supabase/client";
+import { canExportPdf, canShowQr, type Plan } from "@/lib/entitlements";
+import { formatMedsText, type Med as FormatMed } from "@/lib/formatMeds";
+import { loadSnapshot, saveSnapshot } from "@/lib/offlineCache";
+import { saveEmergencySnapshot, hasEmergencySnapshot } from "@/lib/emergencySnapshot";
+import jsPDF from "jspdf";
+import QRCode from "qrcode.react";
+import { randomToken } from "@/lib/token";
+
+type Profile = { id: string; display_name: string };
+type Med = FormatMed & { id: string };
+
+export default function SharePage() {
+  const supabase = useMemo(() => createSupabaseBrowser(), []);
+  const params = useParams<{ id: string }>();
+  const profileId = params.id;
+
+  const [plan, setPlan] = useState<Plan>("free");
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [meds, setMeds] = useState<Med[]>([]);
+  const [text, setText] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  // local emergency QR (device-local) + share-token QR (cross-device)
+  const [localEmergencyUrl, setLocalEmergencyUrl] = useState<string>("");
+  const [hasEmergency, setHasEmergency] = useState(false);
+
+  const [shareUrl, setShareUrl] = useState<string>("");
+  const [shareExpiresAt, setShareExpiresAt] = useState<string>("");
+
+  async function refresh() {
+    setLoading(true);
+    const { data: auth } = await supabase.auth.getUser();
+    if (!auth.user) {
+      location.href = "/login";
+      return;
+    }
+
+    const ent = await supabase.from("entitlements").select("plan").eq("user_id", auth.user.id).maybeSingle();
+    const p = (ent.data?.plan as Plan) ?? "free";
+    setPlan(p);
+
+    const prof = await supabase.from("profiles").select("id, display_name").eq("id", profileId).single();
+    if (prof.error) {
+      alert(prof.error.message);
+      location.href = "/";
+      return;
+    }
+    const profData = prof.data as Profile;
+    setProfile(profData);
+
+    const list = await supabase
+      .from("medications")
+      .select("id,name,dose,frequency,route,indication,notes,is_active")
+      .eq("profile_id", profileId)
+      .order("created_at", { ascending: true });
+
+    if (list.error) {
+      const snap = loadSnapshot(profileId);
+      if (snap) {
+        setMeds(snap.meds as any);
+        setText(formatMedsText(snap.profileName, snap.meds as any));
+        setHasEmergency(hasEmergencySnapshot(profileId));
+        setLocalEmergencyUrl(`${window.location.origin}/profiles/${profileId}/emergency`);
+        setLoading(false);
+        return;
+      }
+      alert(list.error.message);
+      setLoading(false);
+      return;
+    }
+
+    const medsData = (list.data ?? []) as Med[];
+    setMeds(medsData);
+    setText(formatMedsText(profData.display_name, medsData));
+
+    saveSnapshot({
+      profileId,
+      profileName: profData.display_name,
+      meds: medsData,
+      savedAt: new Date().toISOString()
+    });
+
+    setHasEmergency(hasEmergencySnapshot(profileId));
+    setLocalEmergencyUrl(`${window.location.origin}/profiles/${profileId}/emergency`);
+
+    setLoading(false);
+  }
+
+  useEffect(() => {
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profileId]);
+
+  async function copy() {
+    await navigator.clipboard.writeText(text);
+    alert("Copied.");
+  }
+
+  function downloadPdf() {
+    if (!canExportPdf(plan)) {
+      alert("PDF export is available with Plus ($9.99/yr) or Family ($19.99/yr).");
+      return;
+    }
+    const doc = new jsPDF();
+    const lines = doc.splitTextToSize(text, 180);
+    doc.text(lines, 10, 10);
+    doc.save("medications.pdf");
+  }
+
+  function saveEmergency() {
+    if (!profile) return;
+    saveEmergencySnapshot({
+      profileId,
+      profileName: profile.display_name,
+      text,
+      savedAt: new Date().toISOString()
+    });
+    setHasEmergency(true);
+    alert("Emergency Snapshot saved. You can open Emergency View even offline.");
+  }
+
+  async function createShareLink() {
+    if (!canShowQr(plan)) {
+      alert("Share-link QR is available on Family ($19.99/yr).");
+      return;
+    }
+
+    const { data: auth } = await supabase.auth.getUser();
+    if (!auth.user) return;
+
+    const token = randomToken();
+    const expires = new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString();
+
+    const ins = await supabase.from("share_tokens").insert({
+      token,
+      user_id: auth.user.id,
+      profile_id: profileId,
+      expires_at: expires,
+      revoked: false
+    });
+
+    if (ins.error) {
+      alert(ins.error.message);
+      return;
+    }
+
+    const url = `${window.location.origin}/share/${token}`;
+    setShareUrl(url);
+    setShareExpiresAt(expires);
+  }
+
+  if (loading) return <p>Loading…</p>;
+  if (!profile) return null;
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "baseline" }}>
+        <h1 style={{ marginBottom: 4 }}>Doctor View</h1>
+        <Link href={`/profiles/${profileId}`}>← Back</Link>
+      </div>
+
+      <p style={{ marginTop: 0, opacity: 0.8 }}>
+        Profile: <b>{profile.display_name}</b> • Plan: <b>{plan}</b>
+      </p>
+
+      <div style={{ display: "flex", gap: 8, flexWrap: "wrap", margin: "10px 0" }}>
+        <button onClick={copy}>Copy</button>
+        <button onClick={downloadPdf}>Download PDF</button>
+        <button onClick={saveEmergency}>Save Emergency Snapshot</button>
+        <Link href={`/profiles/${profileId}/emergency`}>Open Emergency View</Link>
+        {plan !== "free" && <Link href={`/profiles/${profileId}/print`}>Print-friendly</Link>}
+      </div>
+
+      {plan === "free" && (
+        <div style={{ border: "1px solid #eee", borderRadius: 12, padding: 12, marginBottom: 10 }}>
+          <b>Upgrade for PDF + Print-friendly</b>
+          <div style={{ opacity: 0.8, marginTop: 4 }}>
+            Plus: $9.99/year. Family: $19.99/year (includes share-link QR).
+          </div>
+        </div>
+      )}
+
+      {/* Local Emergency QR (device-local, optional) */}
+      {canShowQr(plan) && hasEmergency && localEmergencyUrl && (
+        <div style={{ border: "1px solid #ddd", borderRadius: 12, padding: 12, marginTop: 12 }}>
+          <div style={{ fontWeight: 900, marginBottom: 8 }}>Local QR: Open Emergency View</div>
+          <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+            <QRCode value={localEmergencyUrl} size={140} />
+            <div style={{ fontSize: 13, opacity: 0.85, maxWidth: 320 }}>
+              Opens Emergency View on this device. (If scanned on another device, it won’t have the saved snapshot.)
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Share-token QR (cross-device, works for clinicians) */}
+      {canShowQr(plan) && (
+        <div style={{ border: "1px solid #ddd", borderRadius: 12, padding: 12, marginTop: 12 }}>
+          <div style={{ fontWeight: 900, marginBottom: 8 }}>Share-link QR (24 hours)</div>
+
+          {!shareUrl ? (
+            <button onClick={createShareLink}>Create Share Link</button>
+          ) : (
+            <div style={{ display: "flex", gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+              <QRCode value={shareUrl} size={160} />
+              <div style={{ fontSize: 13, opacity: 0.9, maxWidth: 360 }}>
+                Staff can scan to view a read-only list on their device.
+                <div style={{ marginTop: 6 }}>
+                  <b>Expires:</b> {new Date(shareExpiresAt).toLocaleString()}
+                </div>
+                <div style={{ marginTop: 6, wordBreak: "break-all" }}>{shareUrl}</div>
+              </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      <pre
+        style={{
+          whiteSpace: "pre-wrap",
+          fontSize: 16,
+          lineHeight: 1.35,
+          border: "1px solid #ddd",
+          borderRadius: 12,
+          padding: 12,
+          marginTop: 12
+        }}
+      >
+        {text}
+      </pre>
+    </div>
+  );
+}
+"use client";
+
+import Link from "next/link";
+import { useParams } from "next/navigation";
+import { useEffect, useState } from "react";
+import { loadEmergencySnapshot, type EmergencySnapshot } from "@/lib/emergencySnapshot";
+
+export default function EmergencyPage() {
+  const params = useParams<{ id: string }>();
+  const profileId = params.id;
+
+  const [snap, setSnap] = useState<EmergencySnapshot | null>(null);
+
+  useEffect(() => {
+    setSnap(loadEmergencySnapshot(profileId));
+  }, [profileId]);
+
+  if (!snap) {
+    return (
+      <div>
+        <h1 style={{ marginBottom: 8 }}>Emergency View</h1>
+        <p style={{ opacity: 0.8 }}>No emergency snapshot saved for this profile yet.</p>
+        <p>
+          Go to <b>Doctor View</b> and tap <b>Save Emergency Snapshot</b>.
+        </p>
+        <Link href={`/profiles/${profileId}/share`}>← Back to Doctor View</Link>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      <div style={{ display: "flex", justifyContent: "space-between", gap: 12, alignItems: "baseline" }}>
+        <h1 style={{ margin: 0 }}>Emergency View</h1>
+        <Link href={`/profiles/${profileId}/share`}>← Doctor View</Link>
+      </div>
+
+      <div style={{ margin: "10px 0", padding: 12, border: "1px solid #ddd", borderRadius: 12 }}>
+        <div style={{ fontSize: 18, fontWeight: 900 }}>{snap.profileName}</div>
+        <div style={{ opacity: 0.8 }}>Saved: {new Date(snap.savedAt).toLocaleString()}</div>
+        <div style={{ marginTop: 6, fontWeight: 800 }}>This is a saved snapshot (read-only).</div>
+      </div>
+
+      <pre
+        style={{
+          whiteSpace: "pre-wrap",
+          fontSize: 20,
+          lineHeight: 1.45,
+          border: "2px solid #111",
+          borderRadius: 12,
+          padding: 14,
+          marginTop: 10
+        }}
+      >
+        {snap.text}
+      </pre>
+    </div>
+  );
+}
+"use client";
+
+import { useEffect, useMemo, useState } from "react";
+import { useParams } from "next/navigation";
+import { createSupabaseBrowser } from "@/lib/supabase/client";
+import { canExportPdf, type Plan } from "@/lib/entitlements";
+import { formatMedsText, type Med as FormatMed } from "@/lib/formatMeds";
+import { loadSnapshot, saveSnapshot } from "@/lib/offlineCache";
+import { splitActiveStopped, safe } from "@/lib/formatMedsTable";
+
+type Med = FormatMed & { id: string };
+
+export default function PrintPage() {
+  const supabase = useMemo(() => createSupabaseBrowser(), []);
+  const params = useParams<{ id: string }>();
+  const profileId = params.id;
+
+  const [plan, setPlan] = useState<Plan>("free");
+  const [profileName, setProfileName] = useState<string>("");
+  const [meds, setMeds] = useState<Med[]>([]);
+  const [loading, setLoading] = useState(true);
+
+  async function refresh() {
+    setLoading(true);
+    const { data: auth } = await supabase.auth.getUser();
+    if (!auth.user) {
+      location.href = "/login";
+      return;
+    }
+
+    const ent = await supabase.from("entitlements").select("plan").eq("user_id", auth.user.id).maybeSingle();
+    const p = (ent.data?.plan as Plan) ?? "free";
+    setPlan(p);
+
+    if (!canExportPdf(p)) {
+      setLoading(false);
+      return;
+    }
+
+    const prof = await supabase.from("profiles").select("id, display_name").eq("id", profileId).single();
+    if (prof.error) {
+      alert(prof.error.message);
+      location.href = "/";
+      return;
+    }
+    setProfileName(prof.data.display_name);
+
+    const list = await supabase
+      .from("medications")
+      .select("id,name,dose,frequency,route,indication,notes,is_active")
+      .eq("profile_id", profileId)
+      .order("created_at", { ascending: true });
+
+    if (list.error) {
+      const snap = loadSnapshot(profileId);
+      if (snap) {
+        setProfileName(snap.profileName);
+        setMeds(snap.meds as any);
+        setLoading(false);
+        return;
+      }
+      alert(list.error.message);
+      setLoading(false);
+      return;
+    }
+
+    const medsData = (list.data ?? []) as Med[];
+    setMeds(medsData);
+
+    saveSnapshot({
+      profileId,
+      profileName: prof.data.display_name,
+      meds: medsData,
+      savedAt: new Date().toISOString()
+    });
+
+    setLoading(false);
+  }
+
+  useEffect(() => {
+    refresh();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [profileId]);
+
+  if (loading) return <p>Loading…</p>;
+
+  if (!canExportPdf(plan)) {
+    return (
+      <div style={{ padding: 16 }}>
+        <h1>Print-friendly Medication List</h1>
+        <p style={{ opacity: 0.85 }}>
+          Printing is available with <b>Plus ($9.99/yr)</b> or <b>Family ($19.99/yr)</b>.
+        </p>
+        <p style={{ opacity: 0.75 }}>Tip: You can still use Doctor View and Copy on the Free plan.</p>
+      </div>
+    );
+  }
+
+  const { active, stopped } = splitActiveStopped(meds);
+  const textForCopy = formatMedsText(profileName || "Profile", meds as any);
+
+  const thStyle: React.CSSProperties = {
+    textAlign: "left",
+    borderBottom: "2px solid #111",
+    padding: "8px 6px",
+    fontWeight: 900
+  };
+
+  const tdStyle: React.CSSProperties = {
+    verticalAlign: "top",
+    borderBottom: "1px solid #ddd",
+    padding: "8px 6px",
+    wordBreak: "break-word"
+  };
+
+  const Table = ({ rows, title }: { rows: Med[]; title: string }) => (
+    <div style={{ marginTop: 14 }}>
+      <div style={{ fontSize: 16, fontWeight: 900, marginBottom: 6 }}>{title}</div>
+      <table style={{ width: "100%", borderCollapse: "collapse", tableLayout: "fixed", fontSize: 13 }}>
+        <thead>
+          <tr>
+            <th style={thStyle}>Medication</th>
+            <th style={thStyle}>Dose</th>
+            <th style={thStyle}>Route</th>
+            <th style={thStyle}>Frequency</th>
+            <th style={thStyle}>Indication</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.length === 0 ? (
+            <tr>
+              <td style={tdStyle} colSpan={5}>
+                (none)
+              </td>
+            </tr>
+          ) : (
+            rows.map((m, idx) => (
+              <tr key={idx}>
+                <td style={tdStyle}>
+                  <div style={{ fontWeight: 900 }}>{safe(m.name) || "-"}</div>
+                  {safe(m.notes) && (
+                    <div style={{ fontSize: 12, opacity: 0.85, marginTop: 2 }}>Notes: {safe(m.notes)}</div>
+                  )}
+                </td>
+                <td style={tdStyle}>{safe(m.dose) || "-"}</td>
+                <td style={tdStyle}>{safe(m.route) || "-"}</td>
+                <td style={tdStyle}>{safe(m.frequency) || "-"}</td>
+                <td style={tdStyle}>{safe(m.indication) || "-"}</td>
+              </tr>
+            ))
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+
+  return (
+    <div style={{ padding: 20 }}>
+      <style>{`
+        @media print {
+          .no-print { display: none !important; }
+          a { color: black; text-decoration: none; }
+          table { page-break-inside: auto; }
+          tr { page-break-inside: avoid; page-break-after: auto; }
+          thead { display: table-header-group; }
+        }
+      `}</style>
+
+      <div className="no-print" style={{ marginBottom: 12, display: "flex", gap: 10, flexWrap: "wrap" }}>
+        <button onClick={() => window.print()}>Print</button>
+        <button onClick={() => navigator.clipboard.writeText(textForCopy)}>Copy</button>
+      </div>
+
+      <div style={{ borderBottom: "2px solid #111", paddingBottom: 10, marginBottom: 12 }}>
+        <div style={{ fontSize: 22, fontWeight: 900 }}>Medication List</div>
+        <div style={{ fontSize: 16, marginTop: 4 }}>
+          <b>Profile:</b> {profileName}
+        </div>
+        <div style={{ fontSize: 13, opacity: 0.8, marginTop: 4 }}>Generated: {new Date().toLocaleString()}</div>
+      </div>
+
+      <Table rows={active} title="Active medications" />
+      {stopped.length > 0 && <Table rows={stopped} title="Stopped medications" />}
+
+      <div style={{ marginTop: 12, fontSize: 12, opacity: 0.8 }}>Last updated in app: {new Date().toLocaleString()}</div>
+    </div>
+  );
+}
+import { NextResponse } from "next/server";
+import { createSupabaseAdmin } from "@/lib/supabase/admin";
+
+export async function GET(_req: Request, { params }: { params: { token: string } }) {
+  const token = params.token;
+  const supabase = createSupabaseAdmin();
+
+  const { data: t, error: tErr } = await supabase
+    .from("share_tokens")
+    .select("token, profile_id, expires_at, revoked")
+    .eq("token", token)
+    .maybeSingle();
+
+  if (tErr || !t) return NextResponse.json({ error: "Invalid link" }, { status: 404 });
+  if (t.revoked) return NextResponse.json({ error: "Link revoked" }, { status: 410 });
+
+  const expiresMs = new Date(t.expires_at).getTime();
+  if (Number.isNaN(expiresMs) || expiresMs < Date.now()) {
+    return NextResponse.json({ error: "Link expired" }, { status: 410 });
+  }
+
+  const { data: prof } = await supabase.from("profiles").select("id, display_name").eq("id", t.profile_id).single();
+
+  const { data: meds, error: mErr } = await supabase
+    .from("medications")
+    .select("name,dose,route,frequency,indication,notes,is_active,updated_at")
+    .eq("profile_id", t.profile_id)
+    .order("created_at", { ascending: true });
+
+  if (mErr) return NextResponse.json({ error: "Could not load medications" }, { status: 500 });
+
+  await supabase.from("share_tokens").update({ last_accessed_at: new Date().toISOString() }).eq("token", token);
+
+  return NextResponse.json({
+    profileName: prof?.display_name ?? "Profile",
+    meds: meds ?? [],
+    generatedAt: new Date().toISOString()
+  });
+}
+"use client";
+
+import { useEffect, useState } from "react";
+import { useParams } from "next/navigation";
+
+type Med = {
+  name: string;
+  dose: string;
+  route: string;
+  frequency: string;
+  indication: string | null;
+  notes: string | null;
+  is_active: boolean;
+  updated_at: string;
+};
+
+export default function ShareTokenPage() {
+  const params = useParams<{ token: string }>();
+  const token = params.token;
+
+  const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState<string | null>(null);
+  const [profileName, setProfileName] = useState("");
+  const [meds, setMeds] = useState<Med[]>([]);
+
+  useEffect(() => {
+    (async () => {
+      try {
+        const res = await fetch(`/api/share/${token}`, { cache: "no-store" });
+        const json = await res.json();
+        if (!res.ok) throw new Error(json.error || "Could not load");
+        setProfileName(json.profileName);
+        setMeds(json.meds || []);
+      } catch (e: any) {
+        setErr(e.message || "Could not load");
+      } finally {
+        setLoading(false);
+      }
+    })();
+  }, [token]);
+
+  if (loading) return <p style={{ padding: 16 }}>Loading…</p>;
+  if (err) {
+    return (
+      <div style={{ padding: 16 }}>
+        <h1>Medication List</h1>
+        <p style={{ color: "crimson" }}>{err}</p>
+      </div>
+    );
+  }
+
+  const active = meds.filter((m) => m.is_active);
+  const stopped = meds.filter((m) => !m.is_active);
+
+  const th: React.CSSProperties = { textAlign: "left", borderBottom: "2px solid #111", padding: "8px 6px", fontWeight: 900 };
+  const td: React.CSSProperties = { verticalAlign: "top", borderBottom: "1px solid #ddd", padding: "8px 6px", wordBreak: "break-word" };
+
+  const Table = ({ title, rows }: { title: string; rows: Med[] }) => (
+    <div style={{ marginTop: 14 }}>
+      <div style={{ fontSize: 18, fontWeight: 900, marginBottom: 6 }}>{title}</div>
+      <table style={{ width: "100%", borderCollapse: "collapse", tableLayout: "fixed", fontSize: 14 }}>
+        <thead>
+          <tr>
+            <th style={th}>Medication</th>
+            <th style={th}>Dose</th>
+            <th style={th}>Route</th>
+            <th style={th}>Frequency</th>
+            <th style={th}>Indication</th>
+          </tr>
+        </thead>
+        <tbody>
+          {rows.length === 0 ? (
+            <tr>
+              <td style={td} colSpan={5}>
+                (none)
+              </td>
+            </tr>
+          ) : (
+            rows.map((m, i) => (
+              <tr key={i}>
+                <td style={td}>
+                  <div style={{ fontWeight: 900 }}>{m.name}</div>
+                  {m.notes && <div style={{ fontSize: 12, opacity: 0.85, marginTop: 2 }}>Notes: {m.notes}</div>}
+                </td>
+                <td style={td}>{m.dose}</td>
+                <td style={td}>{m.route}</td>
+                <td style={td}>{m.frequency}</td>
+                <td style={td}>{m.indication ?? "-"}</td>
+              </tr>
+            ))
+          )}
+        </tbody>
+      </table>
+    </div>
+  );
+
+  return (
+    <div style={{ maxWidth: 760, margin: "0 auto", padding: 16 }}>
+      <style>{`
+        @media print {
+          .no-print { display: none !important; }
+          thead { display: table-header-group; }
+          tr { page-break-inside: avoid; }
+        }
+      `}</style>
+
+      <div className="no-print" style={{ display: "flex", gap: 10, flexWrap: "wrap", marginBottom: 10 }}>
+        <button onClick={() => window.print()}>Print</button>
+      </div>
+
+      <div style={{ borderBottom: "2px solid #111", paddingBottom: 10, marginBottom: 12 }}>
+        <div style={{ fontSize: 24, fontWeight: 900 }}>Medication List</div>
+        <div style={{ marginTop: 4 }}>
+          <b>Profile:</b> {profileName}
+        </div>
+        <div style={{ fontSize: 12, opacity: 0.75, marginTop: 4 }}>Read-only shared link (may expire).</div>
+      </div>
+
+      <Table title="Active medications" rows={active} />
+      {stopped.length > 0 && <Table title="Stopped medications" rows={stopped} />}
+    </div>
+  );
+}
+create extension if not exists "pgcrypto";
+
+create table if not exists public.entitlements (
+  user_id uuid primary key references auth.users(id) on delete cascade,
+  plan text not null default 'free',
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create table if not exists public.profiles (
+  id uuid primary key default gen_random_uuid(),
+  user_id uuid not null references auth.users(id) on delete cascade,
+  display_name text not null,
+  dob date null,
+  created_at timestamptz not null default now()
+);
+
+create index if not exists profiles_user_id_idx on public.profiles(user_id);
+
+create table if not exists public.medications (
+  id uuid primary key default gen_random_uuid(),
+  profile_id uuid not null references public.profiles(id) on delete cascade,
+  name text not null,
+  dose text not null,
+  frequency text not null,
+  route text not null default 'PO',
+  indication text null,
+  notes text null,
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+
+create index if not exists medications_profile_id_idx on public.medications(profile_id);
+
+create or replace function public.set_updated_at()
+returns trigger language plpgsql as $$
+begin
+  new.updated_at = now();
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_meds_updated_at on public.medications;
+create trigger trg_meds_updated_at
+before update on public.medications
+for each row execute procedure public.set_updated_at();
+
+drop trigger if exists trg_entitlements_updated_at on public.entitlements;
+create trigger trg_entitlements_updated_at
+before update on public.entitlements
+for each row execute procedure public.set_updated_at();
+
+-- Share tokens
+create table if not exists public.share_tokens (
+  token text primary key,
+  user_id uuid not null references auth.users(id) on delete cascade,
+  profile_id uuid not null references public.profiles(id) on delete cascade,
+  created_at timestamptz not null default now(),
+  expires_at timestamptz not null,
+  revoked boolean not null default false,
+  last_accessed_at timestamptz null
+);
+
+create index if not exists share_tokens_profile_id_idx on public.share_tokens(profile_id);
+create index if not exists share_tokens_user_id_idx on public.share_tokens(user_id);
+create index if not exists share_tokens_expires_at_idx on public.share_tokens(expires_at);
+
+-- RLS
+alter table public.entitlements enable row level security;
+alter table public.profiles enable row level security;
+alter table public.medications enable row level security;
+alter table public.share_tokens enable row level security;
+
+-- Entitlements policies
+drop policy if exists "entitlements_read_own" on public.entitlements;
+create policy "entitlements_read_own"
+on public.entitlements for select
+using (auth.uid() = user_id);
+
+drop policy if exists "entitlements_insert_self" on public.entitlements;
+create policy "entitlements_insert_self"
+on public.entitlements for insert
+with check (auth.uid() = user_id);
+
+drop policy if exists "entitlements_update_self" on public.entitlements;
+create policy "entitlements_update_self"
+on public.entitlements for update
+using (auth.uid() = user_id)
+with check (auth.uid() = user_id);
+
+-- Profiles policies
+drop policy if exists "profiles_read_own" on public.profiles;
+create policy "profiles_read_own"
+on public.profiles for select
+using (auth.uid() = user_id);
+
+drop policy if exists "profiles_write_own" on public.profiles;
+create policy "profiles_write_own"
+on public.profiles for insert
+with check (auth.uid() = user_id);
+
+drop policy if exists "profiles_update_own" on public.profiles;
+create policy "profiles_update_own"
+on public.profiles for update
+using (auth.uid() = user_id)
+with check (auth.uid() = user_id);
+
+drop policy if exists "profiles_delete_own" on public.profiles;
+create policy "profiles_delete_own"
+on public.profiles for delete
+using (auth.uid() = user_id);
+
+-- Medications policies
+drop policy if exists "meds_read_own" on public.medications;
+create policy "meds_read_own"
+on public.medications for select
+using (
+  exists (
+    select 1 from public.profiles p
+    where p.id = medications.profile_id and p.user_id = auth.uid()
+  )
+);
+
+drop policy if exists "meds_write_own" on public.medications;
+create policy "meds_write_own"
+on public.medications for insert
+with check (
+  exists (
+    select 1 from public.profiles p
+    where p.id = medications.profile_id and p.user_id = auth.uid()
+  )
+);
+
+drop policy if exists "meds_update_own" on public.medications;
+create policy "meds_update_own"
+on public.medications for update
+using (
+  exists (
+    select 1 from public.profiles p
+    where p.id = medications.profile_id and p.user_id = auth.uid()
+  )
+)
+with check (
+  exists (
+    select 1 from public.profiles p
+    where p.id = medications.profile_id and p.user_id = auth.uid()
+  )
+);
+
+drop policy if exists "meds_delete_own" on public.medications;
+create policy "meds_delete_own"
+on public.medications for delete
+using (
+  exists (
+    select 1 from public.profiles p
+    where p.id = medications.profile_id and p.user_id = auth.uid()
+  )
+);
+
+-- Share token policies (owner can manage)
+drop policy if exists "share_tokens_read_own" on public.share_tokens;
+create policy "share_tokens_read_own"
+on public.share_tokens for select
+using (auth.uid() = user_id);
+
+drop policy if exists "share_tokens_insert_own" on public.share_tokens;
+create policy "share_tokens_insert_own"
+on public.share_tokens for insert
+with check (auth.uid() = user_id);
+
+drop policy if exists "share_tokens_update_own" on public.share_tokens;
+create policy "share_tokens_update_own"
+on public.share_tokens for update
+using (auth.uid() = user_id)
+with check (auth.uid() = user_id);
+
+drop policy if exists "share_tokens_delete_own" on public.share_tokens;
+create policy "share_tokens_delete_own"
+on public.share_tokens for delete
+using (auth.uid() = user_id);
+NEXT_PUBLIC_SUPABASE_URL=YOUR_SUPABASE_URL
+NEXT_PUBLIC_SUPABASE_ANON_KEY=YOUR_SUPABASE_ANON_KEY
+SUPABASE_SERVICE_ROLE_KEY=YOUR_SERVICE_ROLE_KEY
+npm install
+npm run dev
+npm run build
+npm start
